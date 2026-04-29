@@ -8,4 +8,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-explainable-macros = { path = "explainable-macros" }
+explainable-macros = { version = "0.1.1", path = "explainable-macros" }
