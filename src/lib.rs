@@ -260,8 +260,12 @@ pub struct Explaining<T: Explainable> {
 }
 
 impl<T: Explainable> Explaining<T> {
-    /// Consume the chain, surface all accumulated explanations in order, and
+    /// Finish the chain, surface all accumulated explanations in order, and
     /// return the final value together with the full explanation record.
+    ///
+    /// Takes `&mut self` so it can be called at the end of a `&mut Self` builder
+    /// chain (the pattern produced by the `#[explainable]` extension methods).
+    /// The inner value is cloned out; the explanations list is drained.
     ///
     /// Text explanations are printed to stdout; visuals are rendered via the
     /// domain crate's [`ExplainDisplay`] implementation.
@@ -271,10 +275,11 @@ impl<T: Explainable> Explaining<T> {
     /// A `(final_value, explanations)` tuple. The [`Vec<Explanation>`] can be
     /// inspected, stored, or re-surfaced later via [`Explanation::surface`].
     #[must_use = "the first element is the result of the operation chain"]
-    pub fn explain(self) -> (T, Vec<Explanation>) {
-        for exp in &self.explanations {
+    pub fn explain(&mut self) -> (T, Vec<Explanation>) {
+        let explanations = std::mem::take(&mut self.explanations);
+        for exp in &explanations {
             exp.surface();
         }
-        (self.inner, self.explanations)
+        (self.inner.clone(), explanations)
     }
 }

@@ -7,13 +7,14 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{FnArg, ItemTrait, Pat, ReturnType, TraitItem, Type, parse_macro_input};
+use syn::{
+    FnArg, GenericArgument, ItemTrait, Pat, PathArguments, ReturnType, TraitItem, Type,
+    TypeParamBound, WherePredicate, parse_macro_input,
+};
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Returns `true` when `ty` looks like a `Result`-style type --- either the
-/// stdlib `Result<T, E>` or a type alias whose name ends with `"Result"` (e.g.
-/// `AudioSampleResult<T>`).
+/// Returns `true` when `ty` looks like a `Result`-style type.
 fn looks_like_result(ty: &Type) -> bool {
     match ty {
         Type::Path(tp) => tp
@@ -29,114 +30,132 @@ fn looks_like_result(ty: &Type) -> bool {
     }
 }
 
+/// Returns `true` when `ty` is a Result-style type whose first generic arg is `()`.
+fn result_ok_is_unit(ty: &Type) -> bool {
+    let Type::Path(tp) = ty else { return false };
+    let Some(seg) = tp.path.segments.last() else {
+        return false;
+    };
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return false;
+    };
+    let Some(GenericArgument::Type(first_ty)) = args.args.first() else {
+        return false;
+    };
+    matches!(first_ty, Type::Tuple(t) if t.elems.is_empty())
+}
+
+/// Returns `true` when `ty` is a Result-style type whose first generic arg is `Self`.
+fn result_ok_is_self(ty: &Type) -> bool {
+    let Type::Path(tp) = ty else { return false };
+    let Some(seg) = tp.path.segments.last() else {
+        return false;
+    };
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return false;
+    };
+    let Some(GenericArgument::Type(ok_ty)) = args.args.first() else {
+        return false;
+    };
+    match ok_ty {
+        Type::Path(p) => p.path.is_ident("Self"),
+        _ => false,
+    }
+}
+
+/// Returns `true` when the return type is chainable — i.e. the method can be
+/// included in the `FooExt` / blanket-impl chain.
+///
+/// A method is chainable when its return is one of:
+/// - `Self` — assign directly
+/// - `Result<Self, _>` / `FooResult<Self>` — unwrap and assign
+/// - `()` or `Result<(), _>` — call for side-effect, no assignment
+///
+/// Methods returning a *concrete* type (e.g. `AudioSamples<'static, Self::Sample>`)
+/// that is *not* `Self` cannot be assigned back to `self.inner: T` in the generic
+/// blanket impl and are excluded from the chain.
+fn is_chainable_return(ret: &ReturnType) -> bool {
+    match ret {
+        // `fn foo() { ... }` — void, chainable
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => {
+            // Direct `Self`
+            if matches!(ty.as_ref(), Type::Path(p) if p.path.is_ident("Self")) {
+                return true;
+            }
+            // `()` tuple type
+            if matches!(ty.as_ref(), Type::Tuple(t) if t.elems.is_empty()) {
+                return true;
+            }
+            if looks_like_result(ty) {
+                // Result<(), _> or Result<Self, _> — both chainable
+                return result_ok_is_unit(ty) || result_ok_is_self(ty);
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` when the `FnArg` is a consuming `self` receiver.
+fn is_consuming_receiver(arg: &FnArg) -> bool {
+    matches!(arg, FnArg::Receiver(r) if r.reference.is_none())
+}
+
+/// Walk `ty` recursively and collect every `Self::X` associated-type reference,
+/// appending unique `X` idents to `found`.
+fn collect_self_assoc_in_type(ty: &Type, found: &mut Vec<syn::Ident>) {
+    match ty {
+        Type::Path(tp) if tp.qself.is_none() => {
+            let segs: Vec<_> = tp.path.segments.iter().collect();
+            // Detect bare `Self::X` paths (two segments, first is "Self").
+            if segs.len() == 2 && segs[0].ident == "Self" {
+                let name = segs[1].ident.clone();
+                if !found.iter().any(|i: &syn::Ident| *i == name) {
+                    found.push(name);
+                }
+            }
+            // Recurse into every set of angle-bracketed generic arguments.
+            for seg in &tp.path.segments {
+                if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for ga in &args.args {
+                        if let GenericArgument::Type(inner) = ga {
+                            collect_self_assoc_in_type(inner, found);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Reference(r) => collect_self_assoc_in_type(&r.elem, found),
+        Type::Slice(s) => collect_self_assoc_in_type(&s.elem, found),
+        Type::Array(a) => collect_self_assoc_in_type(&a.elem, found),
+        Type::Tuple(t) => t
+            .elems
+            .iter()
+            .for_each(|e| collect_self_assoc_in_type(e, found)),
+        _ => {}
+    }
+}
+
 // ─── Attribute macro ──────────────────────────────────────────────────────────
 
 /// Annotate an operation trait to generate the full explaining scaffolding for
 /// every method in that trait.
 ///
-/// # What is generated
+/// # Receiver-type handling
 ///
-/// Given a trait `Foo`, the macro emits three items **in addition to** the
-/// original trait (which is left completely unchanged):
+/// - **`self`** (consuming) — uses `std::mem::replace` to move the value out safely.
+/// - **`&self` / `&mut self`** returning `Self` or `Result<Self, E>` — calls directly.
+/// - **`&mut self`** returning `()` or `Result<(), E>` — calls for side-effect only.
 ///
-/// ## 1. `FooExplainText` --- companion text trait
+/// # Associated-type propagation
 ///
-/// ```rust,ignore
-/// pub trait FooExplainText: explainable::Explainable + Foo {
-///     fn explain_text_some_op(before: &Self, after: &Self) -> String;
-///     // one method per operation
-/// }
-/// ```
+/// Method parameters that reference `Self::X` (associated types from a supertrait) are
+/// handled by declaring `type X;` in the generated `FooExt` trait and setting
+/// `type X = T::X;` in the blanket impl. No substitution of method signatures is needed.
 ///
-/// Implement this on your domain type to author the pedagogical explanations.
-/// Each method receives the state before and after the operation so that real
-/// runtime values can be woven into the text.
+/// # `#[cfg(…)]` propagation
 ///
-/// ## 2. `FooExt` --- extension trait for `Explaining<T>`
-///
-/// ```rust,ignore
-/// pub trait FooExt {
-///     fn some_op(&mut self, /* original params */) -> &mut Self;
-///     // one method per operation
-/// }
-/// ```
-///
-/// Bring this into scope (`use my_crate::FooExt`) to call operation methods
-/// on an `Explaining<T>` chain.
-///
-/// ## 3. Blanket impl of `FooExt` for `Explaining<T>`
-///
-/// ```text
-/// impl<T: Explainable + Foo + FooExplainText> FooExt for Explaining<T> { ... }
-/// ```
-///
-/// Each generated method:
-/// 1. Clones `inner` as `before`.
-/// 2. Calls through to the real, unmodified operation (`self.inner.method(...)`).
-/// 3. Builds an `Explanation` --- text from `FooExplainText`,
-///    visual from `RenderVisual` --- according to the active `ExplainMode`.
-/// 4. Pushes the `Explanation` onto `self.explanations`.
-/// 5. Returns `&mut Self` for chaining.
-///
-/// # Return-type convention
-///
-/// For the state update (`self.inner = …`) to compile generically, the trait
-/// methods should return either:
-///
-/// - `Self` --- the new value directly, or
-/// - `Result<Self, E>` / `FooResult<Self>` --- a `Result` whose `Ok` variant is
-///   `Self`.
-///
-/// Methods whose name ends with `"Result"` or is `"Result"` are unwrapped
-/// automatically. If your trait uses a different convention, add a `where`
-/// clause or a newtype to bridge the gap.
-///
-/// # Limitations (open problems, see design.md)
-///
-/// - Methods whose return type changes the wrapper type (e.g. FFT returns a
-///   `Spectrogram` rather than the same type) are not yet handled; the
-///   generated code will produce a compile error, acting as a clear signal.
-/// - Argument patterns other than `name: Type` (e.g. destructuring) are
-///   silently skipped.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use explainable::{Explainable, ExplainMode, RenderVisual};
-///
-/// #[explainable]
-/// pub trait AudioProcessing {
-///     fn normalize(&self) -> Result<Self, AudioError>;
-///     fn scale(&self, factor: f64) -> Result<Self, AudioError>;
-/// }
-///
-/// // Implement the companion text trait
-/// impl AudioProcessingExplainText for AudioSamples {
-///     fn explain_text_normalize(before: &Self, after: &Self) -> String {
-///         format!(
-///             "Normalization scaled every sample so the peak absolute value \
-///              becomes 1.0. Your peak was {:.4}.",
-///             before.peak()
-///         )
-///     }
-///     fn explain_text_scale(before: &Self, after: &Self) -> String {
-///         format!("Scaled every sample. Peak went from {:.4} to {:.4}.",
-///             before.peak(), after.peak())
-///     }
-/// }
-///
-/// // One line to opt in
-/// impl Explainable for AudioSamples {}
-///
-/// // User-facing API
-/// use AudioProcessingExt; // bring the extension trait into scope
-///
-/// let (result, _) = audio
-///     .explaining(ExplainMode::Both)
-///     .normalize()
-///     .scale(0.5)
-///     .explain();
-/// ```
+/// `#[cfg(…)]` attributes on individual trait methods are forwarded to all generated items.
 #[proc_macro_attribute]
 pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
     let trait_def = parse_macro_input!(input as ItemTrait);
@@ -145,7 +164,6 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
     let ext_trait_name = format_ident!("{}Ext", trait_name);
     let vis = &trait_def.vis;
 
-    // Collect only methods that have a `&self` / `&mut self` receiver.
     let self_methods: Vec<_> = trait_def
         .items
         .iter()
@@ -157,39 +175,114 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
                     .first()
                     .map(|a| matches!(a, FnArg::Receiver(_)))
                     .unwrap_or(false);
-                if has_receiver { Some(f) } else { None }
+                // Exclude methods whose return type cannot be assigned back to
+                // `self.inner: T` in the generic blanket impl (e.g. methods that
+                // return a concrete `AudioSamples<'static, Self::Sample>` rather
+                // than `Self`).
+                let chainable = is_chainable_return(&f.sig.output);
+                if has_receiver && chainable {
+                    Some(f)
+                } else {
+                    None
+                }
             } else {
                 None
             }
         })
         .collect();
 
-    // ── Companion ExplainText trait ──────────────────────────────────────────
+    // ── Collect Self::X associated-type refs from all method params ────────────
+
+    let mut assoc_idents: Vec<syn::Ident> = Vec::new();
+    for m in &self_methods {
+        for param in m.sig.inputs.iter() {
+            if let FnArg::Typed(pt) = param {
+                collect_self_assoc_in_type(&pt.ty, &mut assoc_idents);
+            }
+        }
+    }
+
+    // ── Collect bounds on Self::X from the original trait's where clause ───────
+    // Maps assoc ident → list of bounds so we can emit `type X: Bound1 + Bound2;`.
+
+    let where_bounds: Vec<Vec<&TypeParamBound>> = assoc_idents
+        .iter()
+        .map(|name| {
+            let mut bounds: Vec<&TypeParamBound> = Vec::new();
+            if let Some(wc) = &trait_def.generics.where_clause {
+                for pred in &wc.predicates {
+                    if let WherePredicate::Type(pt) = pred {
+                        // Look for `Self::Name: Bound` predicates.
+                        if let Type::Path(tp) = &pt.bounded_ty {
+                            let segs: Vec<_> = tp.path.segments.iter().collect();
+                            if segs.len() == 2 && segs[0].ident == "Self" && &segs[1].ident == name
+                            {
+                                bounds.extend(pt.bounds.iter());
+                            }
+                        }
+                    }
+                }
+            }
+            bounds
+        })
+        .collect();
+
+    // type X: Bound; declarations for FooExt (with doc so missing_docs is satisfied)
+    let ext_assoc_type_decls: Vec<TokenStream2> = assoc_idents
+        .iter()
+        .zip(where_bounds.iter())
+        .map(|(name, bounds)| {
+            let doc = format!("Associated type `{}` forwarded from the domain type.", name);
+            if bounds.is_empty() {
+                quote! {
+                    #[doc = #doc]
+                    type #name;
+                }
+            } else {
+                quote! {
+                    #[doc = #doc]
+                    type #name: #(#bounds)+*;
+                }
+            }
+        })
+        .collect();
+
+    // type X = T::X; definitions for the blanket impl
+    let ext_assoc_type_impls: Vec<TokenStream2> = assoc_idents
+        .iter()
+        .map(|name| quote! { type #name = T::#name; })
+        .collect();
+
+    // ── Companion ExplainText trait ───────────────────────────────────────────
 
     let explain_text_methods: Vec<TokenStream2> = self_methods
         .iter()
         .map(|m| {
             let method_name = &m.sig.ident;
             let explain_fn = format_ident!("explain_text_{}", method_name);
+            let cfg_attrs: Vec<_> = m
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .collect();
             quote! {
-                /// Returns the pedagogical text explanation for the
-                #[doc = concat!("`", stringify!(#method_name), "`")]
-                /// operation.
-                ///
-                /// `before` is the state of the value before the operation;
-                /// `after` is the state following it. Use real runtime values
-                /// from both to make the explanation concrete.
+                #(#cfg_attrs)*
                 fn #explain_fn(before: &Self, after: &Self) -> String;
             }
         })
         .collect();
 
-    // ── Extension trait --- method signatures ─────────────────────────────────
+    // ── Extension trait — method signatures ───────────────────────────────────
 
     let ext_method_sigs: Vec<TokenStream2> = self_methods
         .iter()
         .map(|m| {
             let method_name = &m.sig.ident;
+            let cfg_attrs: Vec<_> = m
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .collect();
             let non_recv_params: Vec<_> = m
                 .sig
                 .inputs
@@ -197,18 +290,24 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
                 .filter(|a| !matches!(a, FnArg::Receiver(_)))
                 .collect();
             quote! {
+                #(#cfg_attrs)*
                 fn #method_name(&mut self, #(#non_recv_params),*) -> &mut Self;
             }
         })
         .collect();
 
-    // ── Blanket impl --- method bodies ─────────────────────────────────────────
+    // ── Blanket impl — method bodies ──────────────────────────────────────────
 
     let ext_method_impls: Vec<TokenStream2> = self_methods
         .iter()
         .map(|m| {
             let method_name = &m.sig.ident;
             let explain_fn = format_ident!("explain_text_{}", method_name);
+            let cfg_attrs: Vec<_> = m
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .collect();
 
             let non_recv_params: Vec<_> = m
                 .sig
@@ -217,9 +316,6 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
                 .filter(|a| !matches!(a, FnArg::Receiver(_)))
                 .collect();
 
-            // Extract simple `ident: Type` argument names for the call site.
-            // Patterns other than `name: Type` are silently skipped --- the
-            // compiler will catch any mismatch.
             let arg_idents: Vec<_> = non_recv_params
                 .iter()
                 .filter_map(|a| {
@@ -235,23 +331,47 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
                 })
                 .collect();
 
-            // Decide how to update `self.inner` based on the return type.
-            let is_result = match &m.sig.output {
-                ReturnType::Type(_, ty) => looks_like_result(ty),
-                ReturnType::Default => false,
+            let consuming = m
+                .sig
+                .inputs
+                .first()
+                .map(|a| is_consuming_receiver(a))
+                .unwrap_or(false);
+
+            let (is_result, is_void) = match &m.sig.output {
+                ReturnType::Type(_, ty) => {
+                    let r = looks_like_result(ty);
+                    (r, r && result_ok_is_unit(ty))
+                }
+                ReturnType::Default => (false, true),
             };
 
-            let update_inner = if is_result {
-                quote! {
-                    self.inner = self.inner.#method_name(#(#arg_idents),*).unwrap();
+            let update_inner = if is_void {
+                if is_result {
+                    quote! { self.inner.#method_name(#(#arg_idents),*).unwrap(); }
+                } else {
+                    quote! { self.inner.#method_name(#(#arg_idents),*); }
                 }
+            } else if consuming {
+                if is_result {
+                    quote! {
+                        let __taken = ::std::mem::replace(&mut self.inner, before.clone());
+                        self.inner = __taken.#method_name(#(#arg_idents),*).unwrap();
+                    }
+                } else {
+                    quote! {
+                        let __taken = ::std::mem::replace(&mut self.inner, before.clone());
+                        self.inner = __taken.#method_name(#(#arg_idents),*);
+                    }
+                }
+            } else if is_result {
+                quote! { self.inner = self.inner.#method_name(#(#arg_idents),*).unwrap(); }
             } else {
-                quote! {
-                    self.inner = self.inner.#method_name(#(#arg_idents),*);
-                }
+                quote! { self.inner = self.inner.#method_name(#(#arg_idents),*); }
             };
 
             quote! {
+                #(#cfg_attrs)*
                 fn #method_name(&mut self, #(#non_recv_params),*) -> &mut Self {
                     let before = self.inner.clone();
                     #update_inner
@@ -286,48 +406,45 @@ pub fn explainable(_args: TokenStream, input: TokenStream) -> TokenStream {
         })
         .collect();
 
-    // ── Assemble final output ─────────────────────────────────────────────────
+    // ── Assemble output ───────────────────────────────────────────────────────
+
+    let explain_text_doc = format!(
+        "Companion text trait generated by `#[explainable]` for [`{}`].\n\n\
+         Implement one `explain_text_<method>` per operation to supply the pedagogical \
+         text explanation shown when that operation runs inside an explaining chain.",
+        trait_name
+    );
+    let ext_trait_doc = format!(
+        "Extension trait generated by `#[explainable]` for [`{}`].\n\n\
+         Bring this into scope to call `{}` operations on an \
+         [`explainable::Explaining`] chain.",
+        trait_name, trait_name
+    );
 
     let output = quote! {
-        // The original trait is preserved verbatim.
         #trait_def
 
-        /// Companion trait generated by [`#[explainable]`](explainable_macros::explainable).
-        ///
-        /// Implement one `explain_text_<method>` method per operation to supply
-        /// the pedagogical text explanation surfaced (and returned) when that
-        /// operation is called inside an [`explainable::Explaining`] chain.
-        ///
-        /// Each method receives the state of the value `before` and `after` the
-        /// operation so that real runtime values can be woven into the text.
+        #[doc = #explain_text_doc]
+        #[allow(missing_docs)]
         #vis trait #explain_text_trait_name:
             ::explainable::Explainable + #trait_name
         {
             #(#explain_text_methods)*
         }
 
-        /// Extension trait generated by [`#[explainable]`](explainable_macros::explainable).
-        ///
-        /// Implemented automatically for [`explainable::Explaining<T>`] where
-        /// `T: Explainable + Trait + TraitExplainText`. Bring this into scope
-        /// to call operation methods on an explaining chain:
-        ///
-        /// ```rust,ignore
-        /// use my_crate::FooExt;
-        ///
-        /// let (result, _) = value
-        ///     .explaining(ExplainMode::Both)
-        ///     .some_op()
-        ///     .explain();
-        /// ```
+        #[doc = #ext_trait_doc]
+        #[allow(missing_docs)]
         #vis trait #ext_trait_name {
+            #(#ext_assoc_type_decls)*
             #(#ext_method_sigs)*
         }
 
+        #[allow(missing_docs)]
         impl<T> #ext_trait_name for ::explainable::Explaining<T>
         where
             T: ::explainable::Explainable + #trait_name + #explain_text_trait_name,
         {
+            #(#ext_assoc_type_impls)*
             #(#ext_method_impls)*
         }
     };
