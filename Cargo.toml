@@ -4,8 +4,11 @@ resolver = "2"
 
 [package]
 name = "explainable"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+description = "A zero-overhead educational layer for Rust libraries."
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
-explainable-macros = { version = "0.1.1", path = "explainable-macros" }
+explainable-macros = { version = "0.1.1" }

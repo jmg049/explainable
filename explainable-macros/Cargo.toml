@@ -2,6 +2,8 @@
 name = "explainable-macros"
 version = "0.1.1"
 edition = "2024"
+description = "Procedural macros for the explainable crate."
+license = "MIT"
 
 [lib]
 proc-macro = true
